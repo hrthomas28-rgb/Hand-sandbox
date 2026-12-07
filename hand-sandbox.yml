@@ -1,0 +1,294 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Write project files
+        run: |
+          cat > package.json <<'PKG_END'
+          {
+            "name": "hand-sandbox",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/android": "^6.2.0",
+              "@capacitor/core": "^6.2.0",
+              "@mediapipe/tasks-vision": "0.10.14",
+              "matter-js": "0.19.0"
+            },
+            "devDependencies": {
+              "@capacitor/cli": "^6.2.0"
+            }
+          }
+          PKG_END
+          cat > index.html <<'HTML_END'
+          <!doctype html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+          <title>Hand Sandbox</title>
+          <style>
+          :root{--ink:#16202b;--panel:rgba(22,32,43,.82);--accent:#ffd166;--text:#f4f1ea}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none}
+          html,body{margin:0;height:100%;overflow:hidden;background:var(--ink);color:var(--text);font:600 15px system-ui,sans-serif}
+          #cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);opacity:.5}
+          #c{position:fixed;inset:0;touch-action:none}
+          #status{position:fixed;top:max(10px,env(safe-area-inset-top));left:12px;right:12px;font-size:13px;opacity:.85;pointer-events:none}
+          #bar{position:fixed;left:0;right:0;bottom:0;padding:10px 12px max(10px,env(safe-area-inset-bottom));background:var(--panel);display:flex;flex-direction:column;gap:8px}
+          .row{display:flex;gap:8px}
+          button{flex:1;min-height:46px;border:2px solid transparent;border-radius:14px;background:#2a3a4d;color:var(--text);font:inherit}
+          button.on{border-color:var(--accent);background:#34495f}
+          button:active{transform:scale(.97)}
+          #spawn{background:var(--accent);color:var(--ink);font-size:18px;min-height:56px}
+          </style>
+          </head>
+          <body>
+          <video id="cam" playsinline muted autoplay></video>
+          <canvas id="c"></canvas>
+          <div id="status">Starting camera…</div>
+          <div id="bar">
+            <div class="row">
+              <button data-shape="ball" class="on">Ball</button>
+              <button data-shape="box">Box</button>
+              <button data-shape="tri">Triangle</button>
+              <button id="grav" class="on">Gravity</button>
+              <button id="camBtn" class="on">Camera</button>
+            </div>
+            <div class="row">
+              <button id="spawn">Spawn (hold for more)</button>
+              <button id="clear" style="flex:.4">Clear</button>
+            </div>
+          </div>
+          <script src="lib/matter.min.js"></script>
+          <script type="module">
+          import { HandLandmarker, FilesetResolver } from "./lib/vision_bundle.mjs";
+          const { Engine, Bodies, Body, Composite, Constraint } = Matter;
+          const $ = id => document.getElementById(id);
+          const video = $("cam"), canvas = $("c"), ctx = canvas.getContext("2d"), statusEl = $("status"), bar = $("bar");
+          let W, H, DPR, floorY, msg = "", showCam = true, shape = "ball", landmarker = null, gpu = true;
+
+          const engine = Engine.create(); const world = engine.world;
+          const COLORS = ["#ff6f59", "#2ec4b6", "#ffd166", "#8e7dff", "#4cc9f0", "#ef476f"];
+          const objects = [], MAX = 120;
+          let walls = [];
+
+          function resize() {
+            DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+            canvas.width = W * DPR; canvas.height = H * DPR; canvas.style.width = W + "px"; canvas.style.height = H + "px";
+            floorY = H - bar.offsetHeight;
+            Composite.remove(world, walls);
+            const o = { isStatic: true }, t = 300;
+            walls = [Bodies.rectangle(W / 2, floorY + t / 2, W * 3, t, o), Bodies.rectangle(-t / 2, H / 2, t, H * 4, o), Bodies.rectangle(W + t / 2, H / 2, t, H * 4, o)];
+            Composite.add(world, walls);
+          }
+          addEventListener("resize", resize);
+
+          function release(b) { hands.forEach(h => { if (h && h.grab === b) dropGrab(h); }); }
+          function spawn(x, y) {
+            const s = 20 + Math.random() * 20, o = { restitution: .5, friction: .3, frictionAir: .004 };
+            const b = shape === "ball" ? Bodies.circle(x, y, s, o) : shape === "box" ? Bodies.rectangle(x, y, s * 1.7, s * 1.7, o) : Bodies.polygon(x, y, 3, s * 1.2, o);
+            b.color = COLORS[Math.random() * COLORS.length | 0];
+            Body.setVelocity(b, { x: (Math.random() - .5) * 4, y: 0 }); Body.setAngularVelocity(b, (Math.random() - .5) * .2);
+            Composite.add(world, b); objects.push(b);
+            if (objects.length > MAX) { const old = objects.shift(); release(old); Composite.remove(world, old); }
+          }
+          const spawnTop = () => spawn(W * .15 + Math.random() * W * .7, 60);
+
+          /* ---------- UI ---------- */
+          document.querySelectorAll("[data-shape]").forEach(b => b.onclick = () => {
+            shape = b.dataset.shape; document.querySelectorAll("[data-shape]").forEach(x => x.classList.toggle("on", x === b));
+          });
+          $("grav").onclick = e => { const on = engine.gravity.y === 0; engine.gravity.y = on ? 1 : 0; e.target.classList.toggle("on", on); };
+          $("camBtn").onclick = e => { showCam = !showCam; video.style.opacity = showCam ? .5 : 0; e.target.classList.toggle("on", showCam); };
+          $("clear").onclick = () => { objects.splice(0).forEach(o => { release(o); Composite.remove(world, o); }); };
+          let timer = null;
+          const sp = $("spawn");
+          sp.onpointerdown = () => { spawnTop(); timer = setInterval(spawnTop, 130); };
+          ["pointerup", "pointerleave", "pointercancel"].forEach(ev => sp.addEventListener(ev, () => { clearInterval(timer); timer = null; }));
+          canvas.onpointerdown = e => spawn(e.clientX, e.clientY);
+
+          /* ---------- Hands ---------- */
+          const hands = [null, null];
+          const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+          const TIPS = [4, 8, 12, 16, 20], clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+          function toScreen(l) {
+            const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh);
+            return { x: (W - vw * s) / 2 + (1 - l.x) * vw * s, y: (H - vh * s) / 2 + l.y * vh * s };
+          }
+          function newHand() {
+            const bodies = [0, 1, 2, 3, 4, 5].map(() => {
+              const b = Bodies.circle(0, 0, 20, { frictionAir: 0, friction: .6, restitution: .1, collisionFilter: { group: -1 } });
+              b.r = 20; Body.setMass(b, 400); Composite.add(world, b); return b;
+            });
+            return { pts: null, bodies, targets: [], grab: null, con: null, pinch: false, missing: 0, placed: false };
+          }
+          function removeHand(i) { const h = hands[i]; if (!h) return; dropGrab(h); Composite.remove(world, h.bodies); hands[i] = null; }
+          function dropGrab(h) {
+            if (h.con) Composite.remove(world, h.con);
+            h.con = null; h.grab = null; h.bodies[1].collisionFilter.mask = h.bodies[5].collisionFilter.mask = 0xFFFFFFFF;
+          }
+          function updateHand(i, lms) {
+            const raw = lms.map(toScreen); let h = hands[i] || (hands[i] = newHand());
+            h.missing = 0; h.pts = h.pts ? h.pts.map((p, k) => ({ x: p.x + (raw[k].x - p.x) * .55, y: p.y + (raw[k].y - p.y) * .55 })) : raw;
+            const P = h.pts, size = Math.hypot(P[0].x - P[9].x, P[0].y - P[9].y);
+            const palm = [0, 5, 9, 13, 17].reduce((a, k) => ({ x: a.x + P[k].x / 5, y: a.y + P[k].y / 5 }), { x: 0, y: 0 });
+            h.targets = [palm, ...TIPS.map(k => P[k])];
+            const radii = [clamp(size * .5, 22, 80), ...TIPS.map(() => clamp(size * .16, 9, 26))];
+            h.bodies.forEach((b, k) => {
+              if (Math.abs(radii[k] / b.r - 1) > .12) { Body.scale(b, radii[k] / b.r, radii[k] / b.r); b.r = radii[k]; Body.setMass(b, 400); }
+              if (!h.placed) Body.setPosition(b, h.targets[k]);
+            });
+            h.placed = true;
+            // pinch = thumb tip + index tip close together -> grab nearest object
+            const d = Math.hypot(P[4].x - P[8].x, P[4].y - P[8].y) / size;
+            h.pinch = h.pinch ? d < .5 : d < .3;
+            h.pt = { x: (P[4].x + P[8].x) / 2, y: (P[4].y + P[8].y) / 2 };
+            if (h.pinch && !h.grab) {
+              let best = null, bd = 90;
+              objects.forEach(o => { const dd = Math.hypot(o.position.x - h.pt.x, o.position.y - h.pt.y); if (dd < bd) { bd = dd; best = o; } });
+              if (best) {
+                h.grab = best; h.bodies[1].collisionFilter.mask = h.bodies[5].collisionFilter.mask = 0;
+                h.con = Constraint.create({ bodyA: best, pointB: { x: h.pt.x, y: h.pt.y }, stiffness: .2, damping: .15, length: 0 });
+                Composite.add(world, h.con);
+              }
+            } else if (!h.pinch && h.grab) dropGrab(h);
+          }
+          function driveHands() {
+            hands.forEach(h => {
+              if (!h) return;
+              h.bodies.forEach((b, k) => {
+                let vx = h.targets[k].x - b.position.x, vy = h.targets[k].y - b.position.y; const m = Math.hypot(vx, vy);
+                if (m > 45) { vx *= 45 / m; vy *= 45 / m; }
+                Body.setVelocity(b, { x: vx, y: vy }); Body.setAngularVelocity(b, 0);
+              });
+              if (h.con) { h.con.pointB.x = h.pt.x; h.con.pointB.y = h.pt.y; }
+            });
+          }
+
+          /* ---------- Loop ---------- */
+          let acc = 0, last = performance.now(), lastVT = -1, frames = 0;
+          function step() {
+            const now = performance.now(); acc += Math.min(now - last, 100); last = now;
+            for (let n = 0; acc >= 16.667 && n < 3; n++, acc -= 16.667) { driveHands(); Engine.update(engine, 16.667); }
+            objects.forEach(o => { if (o.position.y > H + 300 || o.position.x < -300 || o.position.x > W + 300) { Body.setPosition(o, { x: W / 2, y: 60 }); Body.setVelocity(o, { x: 0, y: 0 }); } });
+          }
+          function detect() {
+            if (!landmarker || video.readyState < 2 || video.currentTime === lastVT) return;
+            lastVT = video.currentTime;
+            try {
+              const res = landmarker.detectForVideo(video, performance.now());
+              for (let i = 0; i < 2; i++) {
+                if (res.landmarks[i]) updateHand(i, res.landmarks[i]);
+                else if (hands[i] && ++hands[i].missing > 8) removeHand(i);
+              }
+            } catch (e) {
+              if (gpu) { gpu = false; landmarker = null; loadTracker().catch(show); } else show(e);
+            }
+          }
+          function draw() {
+            ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.clearRect(0, 0, W, H);
+            ctx.strokeStyle = "rgba(244,241,234,.5)"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(0, floorY); ctx.lineTo(W, floorY); ctx.stroke();
+            objects.forEach(o => {
+              ctx.fillStyle = o.color; ctx.strokeStyle = "rgba(0,0,0,.35)"; ctx.lineWidth = 2; ctx.beginPath();
+              if (o.circleRadius) { ctx.arc(o.position.x, o.position.y, o.circleRadius, 0, 7); ctx.fill(); ctx.stroke();
+                ctx.beginPath(); ctx.moveTo(o.position.x, o.position.y); ctx.lineTo(o.position.x + Math.cos(o.angle) * o.circleRadius, o.position.y + Math.sin(o.angle) * o.circleRadius); ctx.stroke(); }
+              else { o.vertices.forEach((v, k) => k ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y)); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+            });
+            hands.forEach(h => {
+              if (!h || !h.pts) return;
+              ctx.strokeStyle = "rgba(255,209,102,.9)"; ctx.lineWidth = 3; ctx.beginPath();
+              LINKS.forEach(([a, b]) => { ctx.moveTo(h.pts[a].x, h.pts[a].y); ctx.lineTo(h.pts[b].x, h.pts[b].y); }); ctx.stroke();
+              ctx.fillStyle = "rgba(255,209,102,.22)";
+              h.bodies.forEach(b => { ctx.beginPath(); ctx.arc(b.position.x, b.position.y, b.r, 0, 7); ctx.fill(); });
+              if (h.pinch) { ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(h.pt.x, h.pt.y, 8, 0, 7); ctx.fill(); }
+            });
+            if (++frames % 15 === 0) statusEl.textContent = msg || `Hands: ${hands.filter(Boolean).length}  Objects: ${objects.length}`;
+          }
+          function loop() { requestAnimationFrame(loop); detect(); step(); draw(); }
+
+          const show = e => { msg = "Error: " + (e && e.message || e); statusEl.textContent = msg; };
+          addEventListener("unhandledrejection", e => show(e.reason));
+          addEventListener("error", e => show(e.message));
+
+          async function loadTracker() {
+            const fs = await FilesetResolver.forVisionTasks(new URL("./wasm", location.href).href);
+            const buf = new Uint8Array(await (await fetch("./models/hand_landmarker.task")).arrayBuffer());
+            const mk = delegate => HandLandmarker.createFromOptions(fs, { baseOptions: { modelAssetBuffer: buf.slice(), delegate }, runningMode: "VIDEO", numHands: 2 });
+            try { landmarker = await mk(gpu ? "GPU" : "CPU"); } catch (e) { gpu = false; landmarker = await mk("CPU"); }
+            msg = "";
+          }
+          async function start() {
+            resize(); loop();
+            try {
+              video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+              await video.play(); statusEl.textContent = "Loading hand tracking…"; msg = "Loading hand tracking…";
+              await loadTracker();
+              try { await navigator.wakeLock.request("screen"); } catch (e) {}
+            } catch (e) { show(e); }
+          }
+          start();
+          </script>
+          </body>
+          </html>
+          HTML_END
+
+      - name: Install packages
+        run: npm install
+
+      - name: Assemble web files (game, MediaPipe, Matter, hand model)
+        run: |
+          mkdir -p www/lib www/models
+          cp index.html www/index.html
+          cp -r node_modules/@mediapipe/tasks-vision/wasm www/wasm
+          cp node_modules/@mediapipe/tasks-vision/vision_bundle.mjs www/lib/
+          cp node_modules/matter-js/build/matter.min.js www/lib/
+          curl -fL -o www/models/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          ls -R www | head -50
+
+      - name: Capacitor config
+        run: |
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.handsandbox.app",
+            "appName": "Hand Sandbox",
+            "webDir": "www",
+            "server": { "androidScheme": "https" }
+          }
+          EOF
+
+      - name: Add Android project and camera permission
+        run: |
+          npx cap add android
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>#' android/app/src/main/AndroidManifest.xml
+          grep -n "CAMERA" android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hand-sandbox-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
